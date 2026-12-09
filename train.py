@@ -1,8 +1,8 @@
 """
 Trains the Painter with PPO, entirely on the GPU: no Unity, no ML-Agents.
 
-    python train.py --run-id torch-01                 # new run
-    python train.py --run-id torch-01 --resume        # carry on (same lesson, optimizer and step count)
+    python train.py --run-id torch-02                 # new run
+    python train.py --run-id torch-02 --resume        # carry on (same lesson, optimizer and step count)
     python train.py --run-id smoke --envs 64 --max-steps 200000 --bank 2000   # quick test
 
 Writes to runs/<run-id>/: TensorBoard logs (same tag names as ML-Agents, so the two setups chart side by
@@ -26,12 +26,12 @@ from torch.utils.tensorboard import SummaryWriter
 
 from painter import rules as R
 from painter.env import PainterEnv, make_obs
-from painter.model import PainterNet, sample, evaluate, export_onnx
+from painter.model import PainterNet, act, export_onnx
 
 
 @dataclasses.dataclass
 class Config:
-    run_id: str = "torch-01"
+    run_id: str = "torch-02"
     envs: int = 2048              # canvases painted at once
     horizon: int = 64             # decisions per canvas per rollout (rollout = envs x horizon decisions)
     epochs: int = 3
@@ -54,6 +54,7 @@ class Config:
     seed: int = 0
     start_lesson: int = 0
     budget: int = 0               # fixed strokes per painting (0 = sample like the Unity version)
+    amp: int = 1                  # 1 = run the network in bfloat16 on the GPU's tensor cores (much faster), 0 = float32
 
 
 def lr_at(cfg, step):
@@ -89,15 +90,24 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    net = PainterNet(cfg.channels, cfg.hidden).to(dev)
+    net = PainterNet(cfg.channels, cfg.hidden).to(dev).to(memory_format=torch.channels_last)
+    amp = bool(cfg.amp) and dev.type == "cuda"
+
+    def policy(pic, vec, mask, deterministic=False, acts=None):
+        """The network and its choices (or the score of given choices), under bfloat16 autocast when amp is on.
+        Returns actions, log-probability, entropy and value, all float32 / long."""
+        with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
+            out = net(pic.contiguous(memory_format=torch.channels_last), vec)
+            a, lp, ent = act(net, out, mask, deterministic, acts)
+        return a, lp.float(), ent.float(), out[4].float()
     opt = torch.optim.Adam(net.parameters(), lr=cfg.lr)
     step, lesson = 0, cfg.start_lesson
     if state:
         net.load_state_dict(state["net"])
         opt.load_state_dict(state["opt"])
         step, lesson = state["step"], state["lesson"]
-    print(f"{out}: {sum(p.numel() for p in net.parameters()):,} parameters on {dev}, step {step:,}, "
-          f"lesson {R.LESSONS[lesson][0]}")
+    print(f"{out}: {sum(p.numel() for p in net.parameters()):,} parameters on {dev}"
+          f"{' (bfloat16)' if amp else ''}, step {step:,}, lesson {R.LESSONS[lesson][0]}")
 
     t0 = time.time()
     env = PainterEnv(cfg.envs, dev, R.LESSONS[lesson][1], cfg.bank, cfg.seed + step, cfg.budget)
@@ -107,6 +117,28 @@ def main():
     in_lesson = 0
     ep_ret = torch.zeros(cfg.envs, device=dev)
     next_ckpt = (step // cfg.checkpoint_every + 1) * cfg.checkpoint_every
+
+    def evaluate_greedy(n=256):
+        """Paints n scenes of the current lesson taking the top choice every time (as play.py, Unity and the
+        web page do) and returns the average score. Training samples its choices, so this can lag behind."""
+        net.eval()
+        ev = PainterEnv(n, dev, env.complexity, max(2000, n * 4), cfg.seed + 7 + step)
+        done = torch.zeros(n, dtype=torch.bool, device=dev)
+        total = torch.zeros(n, device=dev)
+        with torch.no_grad():
+            for _ in range(2 * R.MAX_BUDGET):
+                pic, vec, mask = ev.obs()
+                a, _, _, _ = policy(pic, vec, mask, deterministic=True)
+                _, d, info = ev.step(a)
+                if info is not None:
+                    fin = d.nonzero().squeeze(1)
+                    first = ~done[fin]
+                    total[fin[first]] = info["score"][first]
+                    done[fin] = True
+                if done.all():
+                    break
+        net.train()
+        return total[done].mean().item()
 
     def save(snapshot):
         blob = dict(net=net.state_dict(), opt=opt.state_dict(), step=step, lesson=lesson,
@@ -130,8 +162,7 @@ def main():
             for _ in range(T):
                 st = env.state()
                 pic, vec, mask = env.obs()
-                logits, v = net(pic, vec)
-                a, lp, _ = sample(logits, mask)
+                a, lp, _, v = policy(pic, vec, mask)
                 r, d, info = env.step(a)
                 for k in keys:
                     buf[k].append(st[k])
@@ -144,7 +175,7 @@ def main():
                         stats[k].append(val)
                     ep_ret[fin] = 0
             pic, vec, mask = env.obs()
-            _, last_v = net(pic, vec)
+            _, _, _, last_v = policy(pic, vec, mask)
 
         # GAE: a done step ends its painting, so nothing flows back across it
         rews, dones, vals = torch.stack(rews), torch.stack(dones).float(), torch.stack(vals)
@@ -175,8 +206,7 @@ def main():
                 idx = perm[i:i + cfg.minibatch]
                 pic, vec, mask = make_obs(*(flat[k][idx] for k in
                                             ("target", "canvas", "left", "budget", "comp", "painting", "brush")))
-                logits, v = net(pic, vec)
-                lp, ent = evaluate(logits, mask, A[idx])
+                _, lp, ent, v = policy(pic, vec, mask, acts=A[idx])
                 adv_b = ADV[idx]
                 adv_b = (adv_b - adv_b.mean()) / (adv_b.std() + 1e-8)
                 ratio = torch.exp(lp - LP[idx])
@@ -227,6 +257,10 @@ def main():
                 in_lesson = 0
         print(line, flush=True)
         if step >= next_ckpt:
+            greedy = evaluate_greedy()
+            w("Painter/Score (top choice)", greedy, step)
+            print(f"{'':>11}  top-choice score on {R.LESSONS[lesson][0]}: {greedy:.3f} "
+                  f"(sampled training paintings above; play.py, Unity and the web use the top choice)")
             save(True)
             next_ckpt += cfg.checkpoint_every
         else:

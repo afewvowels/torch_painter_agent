@@ -18,7 +18,7 @@ are the same, so the two setups can be compared side by side:
 | --- | --- | --- |
 | World | Unity scene, C# (`PainterScenes.cs`, `PainterAgent.cs`) | `painter/env.py`, batched tensors |
 | Trainer | ML-Agents PPO (`config/Painter.yaml`) | `train.py`, about 200 lines of PPO |
-| Brain | ML-Agents ResNet + dense layers | `painter/model.py`, box heads lined up with the brush grid |
+| Brain | ML-Agents ResNet + dense layers | `painter/model.py`: box heads lined up with the brush grid, box edges picked in order |
 | Brain file | `.onnx` (ML-Agents format) | the same format: drops into the Unity scene |
 | Watching | the Unity scene | `play.py` contact sheets, or load the `.onnx` in Unity |
 | Logs | TensorBoard | TensorBoard, same tag names |
@@ -48,9 +48,15 @@ are the same, so the two setups can be compared side by side:
   masks. This is the reference, a copy of `sim/painter/painter_core.py` in the Unity repo.
 - `painter/env.py`: the same rules batched on the GPU, plus the scene bank (targets made on the CPU, kept on
   the GPU, a slice refreshed every rollout).
-- `painter/model.py`: the network, action sampling, and ONNX export in ML-Agents' format.
-- `train.py`: PPO with the curriculum, TensorBoard logging, checkpoints and `--resume`.
-- `check_env.py`: proves `env.py` matches `rules.py` move for move, then times the environment and network.
+- `painter/model.py`: the network, the choices, and ONNX export in ML-Agents' format. A box's edges are picked in
+  order: left, then right knowing where the left went (only at or after it), and the same for top and bottom. With
+  two interchangeable picks (torch-01), both learned "an edge, either one": sampled in training they made
+  full-width strokes (0.58), but each pick's top choice landed on the same edge, a 2 x 2 dot (0.06).
+- `train.py`: PPO with the curriculum, TensorBoard logging, checkpoints and `--resume`. The network runs in bfloat16
+  on the GPU's tensor cores (`--amp 0` for float32). Every snapshot also paints 256 scenes taking the top choice,
+  as Unity and the web page do, and logs it as Painter/Score (top choice).
+- `check_env.py`: proves `env.py` matches `rules.py` move for move, checks an exported `.onnx` makes the same
+  choices as PyTorch, then times the environment and network.
 - `play.py`: paints with a brain (`.onnx` or `.pt`, from either repo) and draws a contact sheet at several budgets.
 
 ## Setup (Windows, NVIDIA GPU)
@@ -70,10 +76,10 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```powershell
 python check_env.py                                   # 1. rules match + speed test (do this first)
 python train.py --run-id smoke --envs 256 --max-steps 300000 --bank 2000   # 2. a quick smoke test
-python train.py --run-id torch-01                     # 3. a real run (60M decisions)
-python train.py --run-id torch-01 --resume            #    carry on after stopping it
+python train.py --run-id torch-02                     # 3. a real run (60M decisions; --max-steps to change)
+python train.py --run-id torch-02 --resume            #    carry on after stopping it
 tensorboard --logdir runs                             #    charts
-python play.py runs\torch-01\Painter-20000000.onnx --complexity 1 --out sheet.png
+python play.py runs\torch-02\Painter-20971520.onnx --complexity 1 --out sheet.png
 ```
 
 Every setting in `train.py`'s `Config` is a command-line flag (`--envs`, `--horizon`, `--minibatch`, `--lr`,

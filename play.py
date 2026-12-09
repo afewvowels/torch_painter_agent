@@ -14,6 +14,8 @@ import numpy as np
 
 from painter import rules as R
 
+SAMPLE = False  # --sample: pick actions at random by the brain's odds (as in training) instead of the top choice
+
 
 class OnnxBrain:
     def __init__(self, path):
@@ -24,26 +26,26 @@ class OnnxBrain:
             raise SystemExit(f"{path} takes {vec.shape[1]} numbers; dip-then-paint brains take {R.VEC_SIZE}")
 
     def act(self, pic, vec, mask):
-        return self.s.run(["deterministic_discrete_actions"],
-                          {"obs_0": pic[None], "obs_1": vec[None], "action_masks": mask[None]})[0][0]
+        out = "discrete_actions" if SAMPLE else "deterministic_discrete_actions"
+        return self.s.run([out], {"obs_0": pic[None], "obs_1": vec[None], "action_masks": mask[None]})[0][0]
 
 
 class TorchBrain:
     def __init__(self, path):
         import torch
-        from painter.model import PainterNet, sample
+        from painter.model import PainterNet, act
         blob = torch.load(path, map_location="cpu")
         cfg = blob.get("config", {})
         self.net = PainterNet(cfg.get("channels", 64), cfg.get("hidden", 512))
         self.net.load_state_dict(blob["net"])
         self.net.eval()
-        self.torch, self.sample = torch, sample
+        self.torch, self.policy = torch, act
 
     def act(self, pic, vec, mask):
         t = self.torch
         with t.no_grad():
-            logits, _ = self.net(t.from_numpy(pic)[None], t.from_numpy(vec)[None])
-            a, _, _ = self.sample(logits, t.from_numpy(mask)[None], deterministic=True)
+            out = self.net(t.from_numpy(pic)[None], t.from_numpy(vec)[None])
+            a, _, _ = self.policy(self.net, out, t.from_numpy(mask)[None], deterministic=not SAMPLE)
         return a[0].numpy()
 
 
@@ -79,7 +81,12 @@ def main():
     ap.add_argument("--seed", type=int, default=21)
     ap.add_argument("--scale", type=int, default=4)
     ap.add_argument("--out", default="sheet.png")
+    ap.add_argument("--sample", action="store_true",
+                    help="sample choices by the brain's odds, as training does (.pt brains, and .onnx brains "
+                         "whose discrete_actions output samples; this repo's .onnx always takes the top choice)")
     args = ap.parse_args()
+    global SAMPLE
+    SAMPLE = args.sample
 
     brain = load(args.brain)
     rng = np.random.default_rng(args.seed)

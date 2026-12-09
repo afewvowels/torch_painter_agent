@@ -14,7 +14,7 @@ import torch
 
 from painter import rules as R
 from painter.env import PainterEnv
-from painter.model import PainterNet, sample
+from painter.model import PainterNet, act, export_onnx
 
 
 def mirror_reset(env, i):
@@ -65,7 +65,11 @@ def check(dev, n=48, decisions=400, complexity=1.0):
                 episodes += 1
                 ref[i] = mirror_reset(env, i)          # the env already started its next painting
             else:
-                assert np.array_equal(env.canvas[i].cpu().numpy(), m["canvas"]), f"canvas differs (env {i})"
+                ec = env.canvas[i].cpu().numpy()
+                bad = np.argwhere(ec != m["canvas"])
+                assert len(bad) == 0, (f"canvas differs (env {i}, decision {step}): {len(bad)} pixels, first at "
+                                       f"row/col {bad[0].tolist()}; stroke {acts[i].tolist()} "
+                                       f"(shape, paint, col, col, row, row)")
     print(f"rules match: {decisions} decisions x {n} canvases, {episodes} paintings finished, "
           f"largest reward gap {worst['reward']:.2e}, largest vector gap {worst['vec']:.2e}")
 
@@ -82,8 +86,7 @@ def speed(dev, n):
             while time.time() - t < 5:
                 pic, vec, mask = env.obs()
                 if with_net or acts is None:
-                    logits, _ = net(pic, vec)
-                    acts, _, _ = sample(logits, mask)
+                    acts, _, _ = act(net, net(pic, vec), mask)
                 else:  # reuse legal-ish actions: pick the first allowed paint on dips
                     acts = acts.clone()
                     acts[:, 1] = mask[:, 3:11].argmax(1)
@@ -91,6 +94,33 @@ def speed(dev, n):
                 steps += n
         sync()
         print(f"{label:24s} {steps / (time.time() - t):>10,.0f} decisions/s with {n} canvases")
+
+
+def export_check(dev):
+    """Exports an untrained brain to ONNX and checks onnxruntime makes the same top choices as PyTorch
+    on real observations (including the edges-in-order logic), so .onnx files behave like training."""
+    import os, tempfile
+    import onnxruntime as ort
+    torch.manual_seed(5)
+    net = PainterNet().to(dev).eval()
+    env = PainterEnv(64, dev, 1.0, bank_size=500, seed=9)
+    path = os.path.join(tempfile.mkdtemp(), "check.onnx")
+    export_onnx(net, path)
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    mismatches = total = 0
+    with torch.no_grad():
+        for _ in range(12):
+            pic, vec, mask = env.obs()
+            a, _, _ = act(net, net(pic, vec), mask, deterministic=True)
+            o = sess.run(["deterministic_discrete_actions"], {"obs_0": pic.cpu().numpy(), "obs_1": vec.cpu().numpy(),
+                                                              "action_masks": mask.cpu().numpy()})[0]
+            mismatches += int((torch.from_numpy(o) != a.cpu()).any(1).sum())
+            total += len(a)
+            assert (a[:, 3] >= a[:, 2]).all() and (a[:, 5] >= a[:, 4]).all(), "second edge before the first"
+            env.step(a)
+    # float32 on CPU vs GPU can flip a near-tie now and then; more than a few percent means a real difference
+    print(f"onnx export: top choices match PyTorch on {total - mismatches}/{total} observations")
+    assert mismatches <= total * 0.05, "the exported brain chooses differently from PyTorch"
 
 
 def main():
@@ -101,6 +131,7 @@ def main():
     dev = torch.device(args.device)
     for c in (0.0, 0.5, 1.0):
         check(dev, complexity=c)
+    export_check(dev)
     speed(dev, args.envs)
 
 

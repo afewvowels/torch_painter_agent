@@ -96,9 +96,17 @@ class PainterEnv:
         self.complexity = complexity
         self.budget_override = budget_override
         self.bank.set_complexity(complexity)
-        # pixel centres, float64 like the reference rules
-        self.cu = ((torch.arange(W, device=device, dtype=torch.float64) + 0.5) / W).view(1, 1, W)
-        self.cv = ((torch.arange(H, device=device, dtype=torch.float64) + 0.5) / H).view(1, H, 1)
+        # Pixel centres and grid lines, float64, computed by numpy exactly as the reference rules compute them
+        # and uploaded as tables. (On the GPU, PyTorch divides by a plain number as "times its reciprocal",
+        # which can differ in the last bit; about 1 in 5 triangle strokes has a pixel centre exactly on its
+        # slope, and that last bit decides whether the pixel is painted.)
+        f64 = dict(device=device, dtype=torch.float64)
+        self.cu = torch.tensor((np.arange(W) + 0.5) / W, **f64).view(1, 1, W)
+        self.cv = torch.tensor((np.arange(H) + 0.5) / H, **f64).view(1, H, 1)
+        self.gx_lo = torch.tensor(np.arange(R.GX) / R.GX, **f64)        # left edge of column cell k
+        self.gx_hi = torch.tensor((np.arange(R.GX) + 1) / R.GX, **f64)  # right edge
+        self.gy_lo = torch.tensor(np.arange(R.GY) / R.GY, **f64)
+        self.gy_hi = torch.tensor((np.arange(R.GY) + 1) / R.GY, **f64)
 
         self.target = torch.zeros(n, H, W, dtype=torch.int8, device=device)
         self.canvas = torch.full((n, H, W), R.UNPAINTED, dtype=torch.int8, device=device)
@@ -159,10 +167,10 @@ class PainterEnv:
     # ------------------------------------------------------------ the brush
     def cover(self, shape, l, r, t, b):
         """Pixels each stroke covers: (N, H, W) bool. Boxes from grid picks, like rules.box_from_action."""
-        u0 = (torch.minimum(l, r).double() / R.GX).view(-1, 1, 1)
-        u1 = ((torch.maximum(l, r) + 1).double() / R.GX).view(-1, 1, 1)
-        v0 = (torch.minimum(t, b).double() / R.GY).view(-1, 1, 1)
-        v1 = ((torch.maximum(t, b) + 1).double() / R.GY).view(-1, 1, 1)
+        u0 = self.gx_lo[torch.minimum(l, r)].view(-1, 1, 1)
+        u1 = self.gx_hi[torch.maximum(l, r)].view(-1, 1, 1)
+        v0 = self.gy_lo[torch.minimum(t, b)].view(-1, 1, 1)
+        v1 = self.gy_hi[torch.maximum(t, b)].view(-1, 1, 1)
         cu, cv = self.cu, self.cv
         rect = (cu >= u0) & (cu < u1) & (cv >= v0) & (cv < v1)
         mx, my = (u0 + u1) * 0.5, (v0 + v1) * 0.5
